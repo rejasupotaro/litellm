@@ -7,7 +7,8 @@ from typing import Final, cast  # noqa: TID251  # Existing casts retained unchan
 
 from pydantic import TypeAdapter
 
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.types.llms.openai import (
     ChatCompletionReasoningItem,
     ChatCompletionReasoningSummaryTextBlock,
@@ -47,7 +48,11 @@ def _readable_thinking_text(block: Mapping[str, object]) -> str:
     """The text a chat model can read back, empty for redacted blocks and malformed ones."""
     if block.get("type") != "thinking":
         return ""
-    return str(block.get("thinking") or "")
+    thinking: Final = block.get("thinking")
+    chunks: Final = as_object_list(thinking)
+    if chunks is None:
+        return str(thinking or "")
+    return "".join(text for chunk in chunks if isinstance(text := (as_str_mapping(chunk) or {}).get("text"), str))
 
 
 def reasoning_content_from_thinking_blocks(
@@ -61,6 +66,16 @@ def reasoning_content_from_thinking_blocks(
 
 
 ENCRYPTED_REASONING_SIGNATURE_PREFIX: Final = "litellm_encrypted_reasoning:"
+TURN_SETTINGS_MARKER: Final = "litellm_turn_settings:"
+TURN_SETTINGS_END: Final = ";"
+GEMINI_THOUGHT_SIGNATURE_PREFIX: Final = "litellm_thought_signature:"
+DUMMY_GEMINI_THOUGHT_SIGNATURE: Final = base64.b64encode(b"skip_thought_signature_validator").decode("ascii")
+
+
+def _prefixed_payload(value: object, prefix: str) -> str | None:
+    if not isinstance(value, str) or not value.startswith(prefix):
+        return None
+    return value.removeprefix(prefix) or None
 
 
 def encrypted_reasoning_signature(encrypted_content: str) -> str:
@@ -77,10 +92,75 @@ def _carries_encrypted_reasoning(signature: object) -> bool:
     return isinstance(signature, str) and signature.startswith(ENCRYPTED_REASONING_SIGNATURE_PREFIX)
 
 
+def _without_turn_settings(payload: str) -> str:
+    """A signature may carry `litellm_turn_settings:<settings>;` ahead of the blob. The settings never contain `;`."""
+    if not payload.startswith(TURN_SETTINGS_MARKER):
+        return payload
+    _, separator, blob = payload.partition(TURN_SETTINGS_END)
+    return blob if separator else ""
+
+
 def encrypted_content_from_signature(signature: object) -> str | None:
-    if not isinstance(signature, str) or not _carries_encrypted_reasoning(signature):
+    if not _carries_encrypted_reasoning(signature):
         return None
-    return signature.removeprefix(ENCRYPTED_REASONING_SIGNATURE_PREFIX) or None
+    return _without_turn_settings(signature.removeprefix(ENCRYPTED_REASONING_SIGNATURE_PREFIX)) or None
+
+
+def is_real_gemini_thought_signature(signature: object) -> bool:
+    if not isinstance(signature, str):
+        return False
+    raw: Final = (
+        signature.removeprefix(GEMINI_THOUGHT_SIGNATURE_PREFIX)
+        if signature.startswith(GEMINI_THOUGHT_SIGNATURE_PREFIX)
+        else signature
+    )
+    return bool(raw) and raw != DUMMY_GEMINI_THOUGHT_SIGNATURE
+
+
+def gemini_thought_signature(thought_signature: str) -> str:
+    """The opaque value a Gemini `thoughtSignature` travels in on `/v1/messages`.
+
+    Anthropic clients echo a thinking block's `signature` and a redacted block's `data`
+    back verbatim, so either field can carry the Gemini signature across turns; the
+    prefix distinguishes it from Anthropic-minted and Responses-bridge signatures.
+    """
+    if thought_signature.startswith(GEMINI_THOUGHT_SIGNATURE_PREFIX):
+        return thought_signature
+    return f"{GEMINI_THOUGHT_SIGNATURE_PREFIX}{thought_signature}"
+
+
+def thought_signature_from_signature(signature: object) -> str | None:
+    raw: Final = _prefixed_payload(signature, GEMINI_THOUGHT_SIGNATURE_PREFIX)
+    return raw if raw is not None and is_real_gemini_thought_signature(raw) else None
+
+
+def _field(source: object, name: str) -> object:
+    mapping: Final = as_str_mapping(source)
+    return mapping.get(name) if mapping is not None else getattr(source, name, None)
+
+
+def tool_call_thought_signature(
+    tool_call: object,
+    *,
+    id_separator: str | None = None,
+    require_real: bool = True,
+) -> str | None:
+    """Extract a Gemini `thought_signature` from a tool call mapping or object."""
+    for holder in (tool_call, _field(tool_call, "function")):
+        if holder is None:
+            continue
+        fields = as_str_mapping(_field(holder, "provider_specific_fields"))
+        if fields is not None:
+            sig = fields.get("thought_signature")
+            if isinstance(sig, str) and (is_real_gemini_thought_signature(sig) if require_real else bool(sig)):
+                return sig
+    if id_separator:
+        call_id: Final = _field(tool_call, "id")
+        if isinstance(call_id, str) and id_separator in call_id:
+            embedded: Final = call_id.split(id_separator, 1)[1]
+            if is_real_gemini_thought_signature(embedded) if require_real else bool(embedded):
+                return embedded
+    return None
 
 
 def _encrypted_reasoning_field(block: Mapping[str, object]) -> object:
@@ -95,6 +175,50 @@ def _encrypted_reasoning_field(block: Mapping[str, object]) -> object:
 
 def encrypted_content_of_block(block: Mapping[str, object]) -> str | None:
     return encrypted_content_from_signature(_encrypted_reasoning_field(block))
+
+
+def thought_signature_of_block(block: Mapping[str, object]) -> str | None:
+    return thought_signature_from_signature(_encrypted_reasoning_field(block))
+
+
+_UNVERIFIED_ENCRYPTED_CONTENT: Final = re.compile(r"encrypted content \S+ could not be verified", re.IGNORECASE)
+
+
+def _provider_error_code(body: object) -> str | None:
+    mapping: Final = as_str_mapping(body)
+    if mapping is None:
+        return None
+    nested: Final = as_str_mapping(mapping.get("error"))
+    source: Final = nested if nested is not None else mapping
+    code: Final = source.get("code")
+    return code if isinstance(code, str) else None
+
+
+def names_invalid_encrypted_content(code: object, body: object, text: str) -> bool:
+    return (
+        code == "invalid_encrypted_content"
+        or _provider_error_code(body) == "invalid_encrypted_content"
+        or "invalid_encrypted_content" in text
+    )
+
+
+def rejects_encrypted_reasoning(code: object, body: object, text: str) -> bool:
+    """The backend refused the request because it cannot decrypt replayed encrypted reasoning."""
+    return names_invalid_encrypted_content(code, body, text) or _UNVERIFIED_ENCRYPTED_CONTENT.search(text) is not None
+
+
+def warn_resending_without_rejected_reasoning(
+    *, provider: str, model: str, status_code: int, code: object, body: object, text: str
+) -> None:
+    verbose_logger.warning(
+        "Backend rejected replayed encrypted reasoning, retrying once without it. "
+        "Enable the encrypted_content_affinity pre-call check to drop such blocks before the call. "
+        "provider=%s model=%s status=%s code=%s",
+        provider,
+        model,
+        status_code,
+        "invalid_encrypted_content" if names_invalid_encrypted_content(code, body, text) else "could_not_be_verified",
+    )
 
 
 _REASONING_SUMMARY_SEPARATOR: Final = "\n\n"
@@ -122,9 +246,13 @@ def _reasoning_summary_part_text(part: object) -> str:
     return text_attr if isinstance(text_attr, str) else ""
 
 
-def _reasoning_item_summary_text(item: Mapping[str, object]) -> str:
-    parts: Final = tuple(_reasoning_summary_part_text(part) for part in _object_sequence(item.get("summary")))
-    return _REASONING_SUMMARY_SEPARATOR.join(part for part in parts if part)
+def _reasoning_parts_text(parts: object) -> str:
+    texts: Final = tuple(_reasoning_summary_part_text(part) for part in _object_sequence(parts))
+    return _REASONING_SUMMARY_SEPARATOR.join(text for text in texts if text)
+
+
+def _reasoning_item_text(item: Mapping[str, object]) -> str:
+    return _reasoning_parts_text(item.get("summary")) or _reasoning_parts_text(item.get("content"))
 
 
 def thinking_block_from_reasoning_item(
@@ -133,8 +261,9 @@ def thinking_block_from_reasoning_item(
     """The chat thinking block that carries one Responses `reasoning` item back to an Anthropic client.
 
     `encrypted_content` rides the same `litellm_encrypted_reasoning:` signature the Responses
-    adapter uses. A summary becomes thinking text. Bytes with no summary become `redacted_thinking`,
-    because an empty thinking string is not something the client can replay.
+    adapter uses. A summary becomes thinking text, and so does the raw `reasoning_text` content of an
+    item that has no summary. Bytes with neither become `redacted_thinking`, because an empty thinking
+    string is not something the client can replay.
     """
     mapping: Final = as_str_mapping(item)
     if mapping is None or mapping.get("type") not in (None, "reasoning"):
@@ -143,7 +272,7 @@ def thinking_block_from_reasoning_item(
     if not isinstance(encrypted_content, str) or not encrypted_content:
         return None
     signature: Final = encrypted_reasoning_signature(encrypted_content)
-    text: Final = _reasoning_item_summary_text(mapping)
+    text: Final = _reasoning_item_text(mapping)
     if not text:
         return ChatCompletionRedactedThinkingBlock(type="redacted_thinking", data=signature)
     return ChatCompletionThinkingBlock(type="thinking", thinking=text, signature=signature)
@@ -181,16 +310,35 @@ def thinking_blocks_with_encrypted_reasoning(
     return (*extra, *direct)
 
 
+def _block_carries_prefix(block: object, prefix: str) -> bool:
+    mapping: Final = as_str_mapping(block)
+    if mapping is None:
+        return False
+    field: Final = _encrypted_reasoning_field(mapping)
+    return isinstance(field, str) and field.startswith(prefix)
+
+
 def is_encrypted_reasoning_block(block: object) -> bool:
     """A thinking or redacted_thinking block carrying Responses API encrypted reasoning.
 
     Only the Responses API that minted the content can read it back, so an Anthropic
     backend has to drop such a block rather than fail signature verification on it.
     """
-    if not isinstance(block, Mapping):
-        return False
-    mapping: Final = cast(Mapping[str, object], block)  # cast-ok: narrowed by isinstance
-    return _carries_encrypted_reasoning(_encrypted_reasoning_field(mapping))
+    return _block_carries_prefix(block, ENCRYPTED_REASONING_SIGNATURE_PREFIX)
+
+
+def is_gemini_thought_signature_block(block: object) -> bool:
+    """A thinking or redacted_thinking block carrying a Gemini `thoughtSignature`.
+
+    Only Gemini can validate the signature back, so an Anthropic backend has to drop
+    such a block rather than fail signature verification on it.
+    """
+    return _block_carries_prefix(block, GEMINI_THOUGHT_SIGNATURE_PREFIX)
+
+
+def is_bridge_reasoning_block(block: object) -> bool:
+    """A thinking or redacted_thinking block carrying non-Anthropic bridge reasoning."""
+    return is_encrypted_reasoning_block(block) or is_gemini_thought_signature_block(block)
 
 
 def is_unsignable_thinking_block(block: object) -> bool:
@@ -203,7 +351,7 @@ def is_unsignable_thinking_block(block: object) -> bool:
     text, since ``display: omitted`` returns signed blocks with empty ``thinking``.
     `redacted_thinking` blocks carry no signature and are always kept.
     """
-    if is_encrypted_reasoning_block(block):
+    if is_bridge_reasoning_block(block):
         return True
     if not isinstance(block, Mapping):
         return False
